@@ -1,0 +1,8 @@
+# Shopping list: a barcode or a product name, one per line.
+# Optional "qty x" prefix and (for barcodes) a trailing label. "#" starts a comment.
+012000001772   Diet Coke 12 pk
+2 x 036000291452
+0-49000-02890-4  Coca-Cola
+diet coke 12 pack
+2 x whole milk gallon
+sharp cheddar cheese

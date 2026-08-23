@@ -1,0 +1,29 @@
+<!--
+  SYNTHETIC fixture. This is NOT a captured Meijer page -- meijer.com was not
+  reachable from the machine this project was written on. It models the shapes
+  the extractor must handle (Next.js data island, ld+json, rendered text) so the
+  parsing logic is testable offline. Replace it with a real saved page from
+  `meijer-locate --debug` to pin the parser to production markup.
+-->
+<html><head><title>Example Cola 12 pk, 12 fl oz cans | Meijer Grocery</title>
+<script id="__NEXT_DATA__" type="application/json">
+{"props":{"pageProps":{"product":{
+  "productId":"9911223","name":"Example Cola 12 pk","brandName":"Example",
+  "packageSize":"12 fl oz / 12 ct","upc":"012000001772",
+  "price":{"currentPrice":8.99,"regularPrice":9.49},
+  "fulfillment":{"inStock":true,"storeId":"123"},
+  "storeInventory":{"storeId":"123","aisleNumber":"12","sectionName":"B",
+                    "shelfLife":"180 days","mapX":41.5,"mapY":88.25}
+}}}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Product","name":"Example Cola 12 pk",
+ "brand":{"@type":"Brand","name":"Example"},
+ "offers":{"@type":"Offer","price":"8.99","priceCurrency":"USD",
+           "availability":"https://schema.org/InStock"}}
+</script></head>
+<body><main>
+  <h1>Example Cola 12 pk</h1>
+  <div data-testid="in-store-location">Aisle 12 at Store #123</div>
+  <p>In stock</p>
+</main></body></html>
