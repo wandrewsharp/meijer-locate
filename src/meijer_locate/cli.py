@@ -251,10 +251,70 @@ def _dry_run_results() -> list[LookupResult]:
     ]
 
 
+def _items_to_look_up(
+    args: argparse.Namespace, console: Console
+) -> list[tuple[str, str | None]] | None:
+    """(term, label) for each thing asked about, or None (having said why) if there's nothing."""
+    if not args.list_path:
+        return [(args.term, None)]
+    try:
+        items = parse_list(args.list_path)
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        return None
+    if not items:
+        console.print("[yellow]That list has no barcodes in it.[/yellow]")
+        return None
+    return [(term, label) for term, label, _qty in items]
+
+
+def _lookup_one(
+    locator: Locator, term: str, args: argparse.Namespace, console: Console
+) -> LookupResult | None:
+    """Look up one term, settling an ambiguous name with --pick or by asking.
+
+    None means the person was asked and cancelled.
+    """
+    result = locator.lookup(term, None, force_query=args.name)
+    if result.status is Status.AMBIGUOUS and args.pick:
+        result = locator.lookup_query(result.matched_query or term, None, pick=args.pick)
+    if result.status is Status.AMBIGUOUS and sys.stdin.isatty():
+        choice = _prompt_for_pick(console, result)
+        if choice is None:
+            return None
+        result = locator.lookup_query(result.matched_query or term, None, pick=choice)
+    return result
+
+
+def _report_ambiguous(
+    console: Console, result: LookupResult, args: argparse.Namespace
+) -> None:
+    if args.as_json or args.as_csv:
+        emit(console, [result], args)
+        return
+    render_candidates(console, result)
+    console.print("\nRe-run with [bold]--pick N[/bold] to choose, "
+                  "[bold]--first[/bold] to take the top match, "
+                  "or give the UPC directly.")
+
+
+def _print_notes(
+    console: Console, notes: list[str], results: list[LookupResult], debug: bool
+) -> None:
+    if debug:
+        for note in notes:
+            console.print(f"[dim]note: {note}[/dim]")
+        return
+    answered = any(r.status in (Status.LOCATED, Status.NO_LOCATION) for r in results)
+    explained = any(r.message for r in results)
+    if notes and not answered and not explained:
+        # Nothing worked and nothing said why -- the note is all we have.
+        console.print(f"[yellow]{notes[-1]}[/yellow]")
+
+
 def cmd_lookup(args: argparse.Namespace, cfg: Config, console: Console) -> int:
     if args.dry_run:
-        results = sort_by_aisle(_dry_run_results())
-        emit(console, results, args)
+        emit(console, sort_by_aisle(_dry_run_results()), args)
         return 0
 
     if not args.list_path and not args.term:
@@ -264,18 +324,9 @@ def cmd_lookup(args: argparse.Namespace, cfg: Config, console: Console) -> int:
     store = _resolve_store(args, cfg, console)
     if store is None:
         return 2
-
-    if args.list_path:
-        try:
-            items = parse_list(args.list_path)
-        except (OSError, ValueError) as exc:
-            console.print(f"[red]{exc}[/red]")
-            return 2
-        if not items:
-            console.print("[yellow]That list has no barcodes in it.[/yellow]")
-            return 2
-    else:
-        items = [(args.term, None, 1)]
+    items = _items_to_look_up(args, console)
+    if items is None:
+        return 2
 
     # A list runs unattended, so it takes the top match rather than stopping to
     # ask about every ambiguous name.
@@ -290,45 +341,24 @@ def cmd_lookup(args: argparse.Namespace, cfg: Config, console: Console) -> int:
         name_pick="first" if (args.first or batch) else "ask",
         search_limit=max(1, args.limit),
     ) as locator:
-        if not batch:
-            term, label, _qty = items[0]
-            result = locator.lookup(term, label, force_query=args.name)
-            if result.status is Status.AMBIGUOUS and args.pick:
-                result = locator.lookup_query(result.matched_query or term, label, pick=args.pick)
-            if result.status is Status.AMBIGUOUS and sys.stdin.isatty():
-                choice = _prompt_for_pick(console, result)
-                if choice is not None:
-                    result = locator.lookup_query(result.matched_query or term, label, pick=choice)
-                else:
-                    console.print("[dim]cancelled[/dim]")
-                    return Status.AMBIGUOUS.exit_code
-            results = [result]
+        if batch:
+            results = locator.lookup_many(items)
         else:
-            results = locator.lookup_many([(code, label) for code, label, _qty in items])
+            result = _lookup_one(locator, args.term, args, console)
+            if result is None:
+                console.print("[dim]cancelled[/dim]")
+                return Status.AMBIGUOUS.exit_code
+            results = [result]
         notes = locator.notes
 
     if len(results) == 1 and results[0].status is Status.AMBIGUOUS:
-        if args.as_json or args.as_csv:
-            emit(console, results, args)
-        else:
-            render_candidates(console, results[0])
-            console.print("\nRe-run with [bold]--pick N[/bold] to choose, "
-                          "[bold]--first[/bold] to take the top match, "
-                          "or give the UPC directly.")
+        _report_ambiguous(console, results[0], args)
         return Status.AMBIGUOUS.exit_code
 
     if len(results) > 1:
         results = sort_by_aisle(results)
     emit(console, results, args)
-
-    if args.debug:
-        for note in notes:
-            console.print(f"[dim]note: {note}[/dim]")
-    elif (notes
-          and not any(r.status in (Status.LOCATED, Status.NO_LOCATION) for r in results)
-          and not any(r.message for r in results)):
-        # Nothing worked and nothing said why -- the note is all we have.
-        console.print(f"[yellow]{notes[-1]}[/yellow]")
+    _print_notes(console, notes, results, args.debug)
 
     if len(results) == 1:
         return results[0].status.exit_code

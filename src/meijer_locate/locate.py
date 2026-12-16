@@ -12,12 +12,15 @@ from .cache import Cache
 from .capture import build_recipe, read_recipe, write_recipe
 from .config import Config
 from .models import LookupResult, SearchHit, Status
-from .providers.base import Blocked, ProviderError, ProviderUnavailable, RateLimiter
+from .providers.base import Blocked, ProviderError, RateLimiter
 from .providers.browser import BrowserProvider
 from .providers.http import HttpProvider
 from .upc import InvalidUPC, candidates, is_barcode_input
 
 __all__ = ["Locator"]
+
+# The site gave a real answer, even if that answer is "no aisle published".
+ANSWERED = (Status.LOCATED, Status.NO_LOCATION)
 
 
 class Locator:
@@ -92,6 +95,13 @@ class Locator:
 
     # -- lookups -----------------------------------------------------------
 
+    def _unresolved(
+        self, status: Status, source: str, message: str, upc: str | None = None, **fields
+    ) -> LookupResult:
+        """A result with no location, saying why. There may not be a barcode yet."""
+        return LookupResult(upc=upc or "", store_id=self.store_id, status=status,
+                            source=source, message=message, **fields)
+
     def lookup(
         self, term: str, label: str | None = None, force_query: bool = False
     ) -> LookupResult:
@@ -101,10 +111,9 @@ class Locator:
         try:
             forms = candidates(term)
         except InvalidUPC as exc:
-            return LookupResult(
-                upc=str(term), store_id=self.store_id, status=Status.ERROR, source="input",
-                message=f"{exc} (to search for a product name instead, pass --name)",
-                label=label,
+            return self._unresolved(
+                Status.ERROR, "input", f"{exc} (to search for a product name instead, pass --name)",
+                upc=str(term), label=label,
             )
 
         key = forms[0]
@@ -126,7 +135,7 @@ class Locator:
         result = self._fetch_live(forms, key)
         if result is not None:
             result.label = label
-            if self.cache is not None and result.status in (Status.LOCATED, Status.NO_LOCATION):
+            if self.cache is not None and result.status in ANSWERED:
                 self.cache.put(result)
             return result
 
@@ -137,50 +146,44 @@ class Locator:
             stale.message = "live lookup failed; aisle is from cache and the price may be out of date"
             return stale
 
-        return LookupResult(
-            upc=key, store_id=self.store_id, status=Status.ERROR, label=label,
-            source="none", message="; ".join(self.notes[-2:]) or "no provider could answer",
+        return self._unresolved(
+            Status.ERROR, "none", "; ".join(self.notes[-2:]) or "no provider could answer",
+            upc=key, label=label,
         )
 
     def _fetch_live(self, forms: list[str], key: str) -> LookupResult | None:
+        """Ask the captured API, then the browser. None if neither could answer."""
         http = self._http_provider()
-        if http is not None:
-            try:
-                result = http.lookup(forms, self.store_id)
-                result.upc = key
-                return result
-            except Blocked as exc:
-                self._api_failed = True
-                self.notes.append(f"api blocked: {exc}")
-            except ProviderError as exc:
-                self._api_failed = True
-                self.notes.append(f"api unusable: {exc}")
-
-        if not self.allow_browser:
-            if http is None:
-                self.notes.append(
-                    "--api-only was requested but no endpoint has been captured yet; "
-                    "run `meijer-locate setup --store <n>` once"
-                )
-            return None
-
-        try:
-            browser = self._browser_provider()
-            result = browser.lookup(forms, self.store_id)
-        except Blocked as exc:
-            return LookupResult(
-                upc=key, store_id=self.store_id, status=Status.BLOCKED,
-                source="browser", message=str(exc),
+        result = self._fetch_from_api(http, forms) if http is not None else None
+        if result is None and self.allow_browser:
+            result = self._fetch_from_browser(forms)
+        elif result is None and http is None:
+            self.notes.append(
+                "--api-only was requested but no endpoint has been captured yet; "
+                "run `meijer-locate setup --store <n>` once"
             )
-        except ProviderUnavailable as exc:
-            self.notes.append(str(exc))
+        if result is not None:
+            result.upc = key
+        return result
+
+    def _fetch_from_api(self, http: HttpProvider, forms: list[str]) -> LookupResult | None:
+        try:
+            return http.lookup(forms, self.store_id)
+        except ProviderError as exc:
+            problem = "blocked" if isinstance(exc, Blocked) else "unusable"
+            self._api_failed = True
+            self.notes.append(f"api {problem}: {exc}")
             return None
+
+    def _fetch_from_browser(self, forms: list[str]) -> LookupResult | None:
+        try:
+            result = self._browser_provider().lookup(forms, self.store_id)
+        except Blocked as exc:
+            return self._unresolved(Status.BLOCKED, "browser", str(exc))
         except ProviderError as exc:
             self.notes.append(str(exc))
             return None
-
-        result.upc = key
-        if result.status in (Status.LOCATED, Status.NO_LOCATION):
+        if result.status in ANSWERED:
             self._maybe_capture(forms)
         return result
 
@@ -214,8 +217,8 @@ class Locator:
         """
         query = " ".join(str(query).split())
         if not query:
-            return LookupResult(upc="", store_id=self.store_id, status=Status.ERROR,
-                                source="input", message="empty search", label=label)
+            return self._unresolved(Status.ERROR, "input", "empty search", label=label)
+        asked = {"label": label, "matched_query": query}
 
         if self.cache is not None and not self.refresh and pick is None:
             known = self.cache.get_resolution(self.store_id, query, self.cfg.location_ttl_hours)
@@ -227,36 +230,31 @@ class Locator:
 
         if not self.allow_browser:
             self.notes.append("searching by name needs the browser; --api-only can't do it")
-            return LookupResult(upc="", store_id=self.store_id, status=Status.ERROR,
-                                source="none", label=label, matched_query=query,
-                                message="name search needs the browser (not available with --api-only)")
+            return self._unresolved(
+                Status.ERROR, "none",
+                "name search needs the browser (not available with --api-only)", **asked)
 
         try:
-            browser = self._browser_provider()
-            hits = browser.search(query, limit=self.search_limit)
-        except Blocked as exc:
-            return LookupResult(upc="", store_id=self.store_id, status=Status.BLOCKED,
-                                source="browser", message=str(exc), label=label,
-                                matched_query=query)
+            hits = self._browser_provider().search(query, limit=self.search_limit)
         except ProviderError as exc:
-            self.notes.append(str(exc))
-            return LookupResult(upc="", store_id=self.store_id, status=Status.ERROR,
-                                source="none", message=str(exc), label=label,
-                                matched_query=query)
+            return self._provider_failure(exc, **asked)
 
         if not hits:
-            return LookupResult(upc="", store_id=self.store_id, status=Status.NOT_FOUND,
-                                source="browser", label=label, matched_query=query,
-                                message=f"nothing at store #{self.store_id} matched {query!r}")
+            return self._unresolved(Status.NOT_FOUND, "browser",
+                                    f"nothing at store #{self.store_id} matched {query!r}", **asked)
 
         chosen = self._choose(hits, pick)
         if chosen is None:
-            return LookupResult(upc="", store_id=self.store_id, status=Status.AMBIGUOUS,
-                                source="browser", label=label, matched_query=query,
-                                hits=hits,
-                                message=f"{len(hits)} products match {query!r}")
+            return self._unresolved(Status.AMBIGUOUS, "browser",
+                                    f"{len(hits)} products match {query!r}", hits=hits, **asked)
 
         return self._locate_hit(chosen, query, label)
+
+    def _provider_failure(self, exc: ProviderError, **fields) -> LookupResult:
+        if isinstance(exc, Blocked):
+            return self._unresolved(Status.BLOCKED, "browser", str(exc), **fields)
+        self.notes.append(str(exc))
+        return self._unresolved(Status.ERROR, "none", str(exc), **fields)
 
     def _choose(self, hits: list[SearchHit], pick: int | None) -> SearchHit | None:
         if pick is not None:
@@ -280,19 +278,12 @@ class Locator:
 
         try:
             result = self._browser_provider().lookup_hit(hit, self.store_id)
-        except Blocked as exc:
-            return LookupResult(upc=hit.upc or "", store_id=self.store_id, status=Status.BLOCKED,
-                                source="browser", message=str(exc), label=label,
-                                matched_query=query)
         except ProviderError as exc:
-            self.notes.append(str(exc))
-            return LookupResult(upc=hit.upc or "", store_id=self.store_id, status=Status.ERROR,
-                                source="none", message=str(exc), label=label,
-                                matched_query=query)
+            return self._provider_failure(exc, upc=hit.upc, label=label, matched_query=query)
 
         result.label = label
         result.matched_query = query
-        if result.status in (Status.LOCATED, Status.NO_LOCATION):
+        if result.status in ANSWERED:
             self._maybe_capture([result.upc] if result.upc else [])
             if self.cache is not None and result.upc:
                 self.cache.put(result)
@@ -306,10 +297,7 @@ class Locator:
 
     def lookup_many(self, items: Iterable[tuple[str, str | None]]) -> list[LookupResult]:
         """One shared session for the whole list -- never a browser per item."""
-        results = []
-        for raw, label in items:
-            results.append(self.lookup(raw, label))
-        return results
+        return [self.lookup(raw, label) for raw, label in items]
 
     def capture_only(self, raw_upc: str) -> tuple[LookupResult, dict | None]:
         """Used by `setup`: force the browser path and report what was captured."""

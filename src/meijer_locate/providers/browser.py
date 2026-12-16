@@ -321,8 +321,7 @@ class BrowserProvider:
         return []
 
     def _upc_on_page(self, html: str) -> str | None:
-        from ..extract import json_blobs_from_html as _blobs
-        for payload in [rec.body for rec in self.recorder.recordings] + _blobs(html):
+        for payload in [rec.body for rec in self.recorder.recordings] + json_blobs_from_html(html):
             found = extract_upc(payload)
             if found:
                 return found
